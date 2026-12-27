@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" stroke-linecap="round" stroke-linejoin="round">
+<defs><linearGradient id="bg-cc-bridge" x2="0.55" y2="1"><stop stop-color="#4183AE"/><stop offset="1" stop-color="#112548"/></linearGradient></defs>
+<rect width="96" height="96" rx="24" fill="url(#bg-cc-bridge)"/>
+<rect x="13" y="23" width="70" height="52" rx="11" fill="#101f38" stroke="#d7f6ff" stroke-width="4"/>
+<path d="M36 39L25 49l11 10M60 39l11 10-11 10" fill="none" stroke="white" stroke-width="6"/>
+<path d="M40 61l16-24" stroke="#54edcc" stroke-width="6"/>
+</svg>
