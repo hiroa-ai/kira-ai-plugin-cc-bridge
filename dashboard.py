@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import codecs
-import copy
-import hashlib
 import json
 import os
 import re
@@ -88,19 +86,22 @@ class TaskStore:
             db.execute("""CREATE TABLE IF NOT EXISTS tasks (
                 seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
                 sid TEXT NOT NULL, agent TEXT NOT NULL, instruction TEXT NOT NULL,
+                workspace TEXT NOT NULL, requested_workspace TEXT NOT NULL, new_session INTEGER NOT NULL,
                 created REAL NOT NULL, started REAL, ended REAL, status TEXT NOT NULL,
                 output TEXT NOT NULL, result TEXT NOT NULL, truncated INTEGER NOT NULL,
                 failure TEXT, exit_code INTEGER, cli_error INTEGER
             )""")
             db.execute("""CREATE TABLE IF NOT EXISTS sessions (
-                sid TEXT PRIMARY KEY, config TEXT NOT NULL, agents TEXT NOT NULL
+                sid TEXT NOT NULL, workspace TEXT NOT NULL, agent TEXT NOT NULL,
+                executable TEXT NOT NULL, session_id TEXT,
+                PRIMARY KEY(sid, workspace, agent, executable)
             )""")
             db.execute(
                 """UPDATE tasks SET status='interrupted', ended=?
                           WHERE status IN ('queued', 'running')""",
                 (time.time(),),
             )
-            self.tasks = {}
+            self.records = []
             for row in db.execute("SELECT * FROM tasks ORDER BY seq"):
                 record = {
                     k: row[k] for k in row.keys() if k != "seq" and row[k] is not None
@@ -109,32 +110,31 @@ class TaskStore:
                 record["truncated"] = bool(record["truncated"])
                 if "cli_error" in record:
                     record["cli_error"] = bool(record["cli_error"])
-                self.tasks[record["id"]] = record
-            self.sessions = {
-                row["sid"]: {
-                    "config": row["config"],
-                    "agents": json.loads(row["agents"]),
-                }
-                for row in db.execute("SELECT * FROM sessions")
-            }
+                record["new_session"] = bool(record["new_session"])
+                self.records.append(record)
 
-    def write(self, records, sessions):
-        tasks = {r["id"]: r for r in records}
-        removed = self.tasks.keys() - tasks.keys()
-        changed = [r for key, r in tasks.items() if self.tasks.get(key) != r]
-        updated = [
-            (sid, session["config"], json.dumps(session["agents"]))
-            for sid, session in sessions.items()
-            if self.sessions.get(sid) != session
-        ]
-        if not (removed or changed or updated):
-            return
+    def resume(self, identity):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                """SELECT session_id FROM sessions
+                WHERE sid=? AND workspace=? AND agent=? AND executable=?""",
+                identity,
+            ).fetchone()
+        if row and row[0] is None:
+            raise TaskError(
+                "missingSession",
+                "Previous CLI session ID is unavailable. Start a new conversation with new_session=true.",
+            )
+        return row[0] if row else None
+
+    def write(self, records, session=None, removed=None):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.executemany("DELETE FROM tasks WHERE id=?", [(key,) for key in removed])
+            if removed is not None:
+                db.execute("DELETE FROM tasks WHERE id=?", (removed,))
             db.executemany(
                 """INSERT INTO tasks
-                (id,sid,agent,instruction,created,started,ended,status,output,result,truncated,failure,exit_code,cli_error)
-                VALUES (:id,:sid,:agent,:instruction,:created,:started,:ended,:status,:output,:result,:truncated,:failure,:exit_code,:cli_error)
+                (id,sid,agent,instruction,workspace,requested_workspace,new_session,created,started,ended,status,output,result,truncated,failure,exit_code,cli_error)
+                VALUES (:id,:sid,:agent,:instruction,:workspace,:requested_workspace,:new_session,:created,:started,:ended,:status,:output,:result,:truncated,:failure,:exit_code,:cli_error)
                 ON CONFLICT(id) DO UPDATE SET
                     started=excluded.started, ended=excluded.ended, status=excluded.status,
                     output=excluded.output, result=excluded.result, truncated=excluded.truncated,
@@ -144,51 +144,56 @@ class TaskStore:
                         ("started", "ended", "failure", "exit_code", "cli_error")
                     )
                     | r
-                    for r in changed
+                    for r in records
                 ),
             )
-            db.executemany(
-                """INSERT INTO sessions (sid,config,agents) VALUES (?,?,?)
-                ON CONFLICT(sid) DO UPDATE SET config=excluded.config, agents=excluded.agents""",
-                updated,
-            )
-        self.tasks = tasks
-        self.sessions = sessions
+            if session is not None:
+                db.execute(
+                    """INSERT INTO sessions (sid,workspace,agent,executable,session_id)
+                    VALUES (?,?,?,?,?) ON CONFLICT(sid,workspace,agent,executable)
+                    DO UPDATE SET session_id=excluded.session_id""",
+                    session,
+                )
+
+
+def queue_key(record):
+    return record["sid"], os.path.normcase(record["workspace"])
 
 
 class TaskPanel:
     def __init__(self, plugin, data: Path):
         self.plugin = plugin
         self.data = data.resolve()
-        self.workspace = plugin.workspace_path
-        self.workspace.mkdir(parents=True, exist_ok=True)
-        data = self.data
-        data.mkdir(parents=True, exist_ok=True, mode=0o700)
-        data.chmod(0o700)
-        self.store = TaskStore(data / "tasks.sqlite3")
-        self.records = [r.copy() for r in self.store.tasks.values()]
-        self.sessions = copy.deepcopy(self.store.sessions)
-        self.workers: dict[str, asyncio.Task] = {}
-        self.stopping: set[str] = set()
+        self.data.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.data.chmod(0o700)
+        self.store = TaskStore(self.data / "tasks.sqlite3")
+        self.records = self.store.records
+        self.workers: dict[tuple[str, str], asyncio.Task] = {}
+        self.stopping = set()
+        self._prompts = {}
         self.closing = False
-        self.lock = asyncio.Condition()
-        self.owner = None
+        self.lock = asyncio.Lock()
         self._save_lock = asyncio.Lock()
 
-    async def save(self):
+    async def save(self, *records, session=None, removed=None):
+        if not records:
+            return
         async with self._save_lock:
-            # Records have scalar fields. Agent maps must also be copied.
-            records = [r.copy() for r in self.records]
-            sessions = copy.deepcopy(self.sessions)
             write = asyncio.create_task(
-                asyncio.to_thread(self.store.write, records, sessions)
+                asyncio.to_thread(
+                    self.store.write, [r.copy() for r in records], session, removed
+                )
             )
             try:
                 await asyncio.shield(write)
             except asyncio.CancelledError:
-                # A cancelled await does not stop a transaction in a thread.
                 await write
                 raise
+
+    def identity(self, record):
+        agent = record["agent"]
+        cfg = self.plugin.plugin_cfg.get(agent) or {}
+        return (*queue_key(record), agent, str(cfg.get("executable") or agent).strip())
 
     def allowed(self, sid):
         if (
@@ -199,10 +204,13 @@ class TaskPanel:
         ):
             raise ValueError("Session is not allowed")
 
-    async def submit(self, sid, agent, prompt, queue=False):
+    async def submit(
+        self, sid, agent, prompt, queue=False, *, workspace="", new_session=False
+    ):
         self.allowed(sid)
         if (
-            not isinstance(agent, str)
+            not isinstance(new_session, bool)
+            or not isinstance(agent, str)
             or agent not in {"codex", "claude"}
             or not isinstance(prompt, str)
             or not prompt.strip()
@@ -212,15 +220,19 @@ class TaskPanel:
         try:
             prompt.encode("utf-8")
             sid.encode("utf-8")
+            if isinstance(workspace, str):
+                workspace.encode("utf-8")
         except UnicodeError as exc:
             raise ValueError("Instruction and session must be valid Unicode") from exc
+        root = await asyncio.to_thread(self.plugin._resolve_workspace, sid, workspace)
+        key = (sid, os.path.normcase(str(root)))
         async with self.lock:
             if self.closing:
                 raise ValueError("Plugin is shutting down")
-            if sid in self.stopping:
+            if key in self.stopping:
                 raise ValueError("Session is being cancelled")
             pending = [
-                r for r in self.records if r["sid"] == sid and r["status"] in ACTIVE
+                r for r in self.records if queue_key(r) == key and r["status"] in ACTIVE
             ]
             if pending and (not queue or pending[0]["agent"] != agent):
                 raise ValueError(
@@ -231,17 +243,12 @@ class TaskPanel:
                 or sum(r["status"] in ACTIVE for r in self.records) >= 32
             ):
                 raise ValueError("Task queue is full")
-            if len(self.sessions) >= 100 and sid not in self.sessions:
-                raise ValueError("Session limit reached")
-            config = hashlib.sha256(
-                json.dumps(self.plugin.plugin_cfg, sort_keys=True).encode()
-            ).hexdigest()
-            session = self.sessions.setdefault(sid, {"agents": {}, "config": config})
-            if session["config"] != config:
-                session.update(agents={}, config=config)
             record = dict(
                 id=uuid.uuid4().hex,
                 sid=sid,
+                workspace=str(root),
+                requested_workspace=workspace.strip(),
+                new_session=new_session,
                 agent=agent,
                 instruction=redact(prompt),
                 status="queued",
@@ -251,78 +258,68 @@ class TaskPanel:
                 result="",
                 truncated=False,
             )
+            old = (
+                next((r for r in self.records if r["status"] not in ACTIVE), None)
+                if len(self.records) >= 100
+                else None
+            )
             self.records.append(record)
-            while len(self.records) > 100:
-                old = next((r for r in self.records if r["status"] not in ACTIVE), None)
-                if old is None:
-                    raise ValueError("History is full")
-                self.records.remove(old)
-            # Pending prompts live only in memory and are never replayed after restart.
-            record_id = record["id"]
-            self._prompts[record_id] = prompt
+            self._prompts[record["id"]] = prompt
             try:
-                await self.save()
-            except BaseException:
-                self._prompts.pop(record_id, None)
+                await self.save(record, removed=old["id"] if old else None)
+            except asyncio.CancelledError:
+                record.update(
+                    status="cancelled", ended=time.time(), result="Submission cancelled"
+                )
+                self._prompts.pop(record["id"], None)
+                await self.save(record, removed=old["id"] if old else None)
+                if old:
+                    self.records.remove(old)
+                raise
+            except Exception:
+                self._prompts.pop(record["id"], None)
                 self.records.remove(record)
                 raise
-            if sid not in self.workers:
-                self.workers[sid] = asyncio.create_task(self.run(sid))
-            return {
-                "id": record_id,
-                "status": "queued",
-                "semantics": "Runs after current task succeeds; never injected into a running CLI",
-            }
+            if old:
+                self.records.remove(old)
+            if key not in self.workers:
+                self.workers[key] = asyncio.create_task(self.run(key))
+            return {"id": record["id"], "status": "queued", "workspace": str(root)}
 
-    @property
-    def _prompts(self):
-        if not hasattr(self, "_pending_prompts"):
-            self._pending_prompts = {}
-        return self._pending_prompts
-
-    def _discard_pending(self, sid, reason):
-        changed = False
-        for record in self.records:
-            if record["sid"] == sid and record["status"] in ACTIVE:
-                record.update(status="cancelled", ended=time.time(), result=reason)
-                self._prompts.pop(record["id"], None)
-                changed = True
+    def _discard_pending(self, key, reason):
+        changed = []
+        for r in self.records:
+            if queue_key(r) == key and r["status"] in ACTIVE:
+                r.update(status="cancelled", ended=time.time(), result=reason)
+                self._prompts.pop(r["id"], None)
+                changed.append(r)
         return changed
 
-    def _ready(self, sid):
-        pending = [r for r in self.records if r["status"] == "queued"]
-        return (
-            self.closing
-            or not any(r["sid"] == sid for r in pending)
-            or (self.owner is None and pending[0]["sid"] == sid)
-        )
-
-    async def run(self, sid):
+    async def run(self, key):
         try:
             while not self.closing:
                 async with self.lock:
-                    await self.lock.wait_for(lambda: self._ready(sid))
                     current = next(
-                        (r for r in self.records if r["status"] == "queued"), None
+                        (
+                            r
+                            for r in self.records
+                            if r["status"] == "queued" and queue_key(r) == key
+                        ),
+                        None,
                     )
-                    if (
-                        not current
-                        or current["sid"] != sid
-                        or self.closing
-                        or sid in self.stopping
-                    ):
+                    if not current or self.closing or key in self.stopping:
                         break
-                    self.owner = sid
-                    self.allowed(sid)
+                    self.allowed(current["sid"])
                     current.update(status="running", started=time.time())
+                session = None
                 try:
-                    await self.save()
-                    current["status"] = await asyncio.wait_for(
-                        self.execute(current, self.workspace),
-                        self.plugin.timeout_seconds,
+                    await self.save(current)
+                    status, session_id = await asyncio.wait_for(
+                        self.execute(current), self.plugin.timeout_seconds
                     )
-                    if current["status"] == "completed":
-                        self.sessions[sid]["agents"].setdefault(current["agent"], None)
+                    current["status"] = status
+                    if status == "completed":
+                        session = (*self.identity(current), session_id)
                 except asyncio.TimeoutError:
                     current.update(status="timed_out", result="Task timed out")
                 except asyncio.CancelledError:
@@ -334,49 +331,44 @@ class TaskPanel:
                         failure=exc.code
                         if isinstance(exc, TaskError)
                         else "executionFailed",
-                        exit_code=exc.exit_code if isinstance(exc, TaskError) else None,
                         result=str(exc)
                         if isinstance(exc, TaskError)
                         else f"Task failed ({type(exc).__name__}). Check KiraAI logs.",
                     )
-                finally:
-                    # Retire the old queue before exposing the terminal state to submit().
-                    if current["status"] != "completed":
-                        self._discard_pending(
-                            sid, "Queue stopped; submit explicitly to continue"
-                        )
-                    current["ended"] = time.time()
-                    self._prompts.pop(current["id"], None)
-                    await self.save()
-                async with self.lock:
-                    self.owner = None
-                    self.lock.notify_all()
+                current["ended"] = time.time()
+                self._prompts.pop(current["id"], None)
+                discarded = (
+                    []
+                    if current["status"] == "completed"
+                    else self._discard_pending(
+                        key, "Queue stopped; submit explicitly to continue"
+                    )
+                )
+                await self.save(current, *discarded, session=session)
                 await self.plugin._panel_notice(current)
         finally:
-            # Retire synchronously so a concurrent submit always starts a new worker.
-            changed = self._discard_pending(
-                sid, "Queue stopped; submit explicitly to continue"
-            )
-            self.workers.pop(sid, None)
-            async with self.lock:
-                if self.owner == sid:
-                    self.owner = None
-                self.lock.notify_all()
-            if changed:
-                await self.save()
+            self.workers.pop(key, None)
+            await self.save(*self._discard_pending(key, "Queue stopped"))
 
-    async def execute(self, record, root):
+    async def execute(self, record):
         agent = record["agent"]
-        sessions = self.sessions[record["sid"]]["agents"]
-        resume = sessions.get(agent)
-        if agent in sessions and resume is None:
-            raise TaskError(
-                "missingSession",
-                "Previous CLI session ID is unavailable; refusing an implicit new session",
-            )
+        resume = (
+            None
+            if record["new_session"]
+            else await asyncio.to_thread(self.store.resume, self.identity(record))
+        )
+        sessions = {agent: resume}
+        root = Path(record["workspace"])
+
+        def prepare():
+            if root.resolve() != root:
+                raise ValueError("Workspace has been redirected")
+            root.mkdir(parents=True, exist_ok=True)
+
+        await asyncio.to_thread(prepare)
         command = self.plugin._build_command(agent, "", resume)
         if os.name == "nt":
-            # Resolve npm .cmd shims before changing to the shared directory.
+            # Resolve npm .cmd shims before changing directories.
             executable = await asyncio.to_thread(shutil.which, command[0])
             if not executable:
                 raise FileNotFoundError(command[0])
@@ -413,26 +405,28 @@ class TaskPanel:
                     return
 
         async def read(stream):
-            buffer = b""
-            dropping = False
-            while True:
-                chunk = await stream.read(4096)
-                if not chunk:
-                    break
-                buffer += chunk
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
-                    if not dropping and len(line) <= 65536:
-                        self.consume(record, line, sessions, agent)
-                    else:
-                        record["truncated"] = True
-                    dropping = False
-                if len(buffer) > 65536:
-                    buffer = b""
-                    dropping = True
-                    record["truncated"] = True
-            if buffer and not dropping:
+            buffer = bytearray()
+            while chunk := await stream.read(65536):
+                pieces = chunk.split(b"\n")
+                for index, part in enumerate(pieces):
+                    buffer.extend(part)
+                    if len(buffer) > 8 * 1024 * 1024:
+                        raise TaskError("eventTooLarge", "CLI event exceeds 8 MiB")
+                    if index < len(pieces) - 1:
+                        self.consume(record, buffer, sessions, agent)
+                        buffer.clear()
+            if buffer:
                 self.consume(record, buffer, sessions, agent)
+
+        async def wait_for_exit():
+            # asyncio wait() can wait for pipes held by descendants after CLI exit.
+            while process.returncode is None:
+                try:
+                    await asyncio.wait_for(process.wait(), 0.2)
+                except asyncio.TimeoutError:
+                    continue
+            if os.name == "posix":
+                _kill_group(process)
 
         async def write():
             process.stdin.write(self._prompts[record["id"]].encode())
@@ -443,13 +437,14 @@ class TaskPanel:
             finally:
                 process.stdin.close()
 
+        watcher = asyncio.create_task(wait_for_exit())
         readers = [
             asyncio.create_task(read(process.stdout)),
             asyncio.create_task(read_stderr()),
             asyncio.create_task(write()),
+            watcher,
         ]
         try:
-            await process.wait()
             await asyncio.gather(*readers)
             if process.returncode or record.get("cli_error"):
                 record["failure"] = "cliFailed"
@@ -463,20 +458,20 @@ class TaskPanel:
                 self.plugin.log.error(
                     "CC Bridge task %s: %s", record["id"], record["result"]
                 )
-                return "failed"
+                return "failed", None
             if not record["result"]:
                 record["result"] = (
                     record["output"][-self.plugin.max_output_chars :]
                     or "CLI ended without text output"
                 )
-            return "completed"
+            return "completed", sessions[agent]
         finally:
-            # Kill the group even when the leader exited, to close inherited pipes.
-            _kill_group(process)
-            await process.wait()
+            if not watcher.done() or watcher.cancelled():
+                _kill_group(process)
             for reader in readers:
                 reader.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
+            await process.communicate()
 
     def consume(self, record, line, sessions, agent):
         text = line.decode("utf-8", "replace")
@@ -532,51 +527,57 @@ class TaskPanel:
         record["offset"] = len(record["output"])
         record["truncated"] |= len(text) > available
 
-    async def cancel(self, sid, task_id=None):
+    async def cancel(self, sid, task_id=None, *, workspace=""):
         self.allowed(sid)
+        if task_id is None:
+            root = await asyncio.to_thread(
+                self.plugin._resolve_workspace, sid, workspace
+            )
+            key = (sid, os.path.normcase(str(root)))
         async with self.lock:
-            if task_id is not None and not any(
-                r["sid"] == sid and r["id"] == task_id and r["status"] in ACTIVE
-                for r in self.records
-            ):
-                raise LookupError("Task is no longer active")
-            if sid in self.stopping or self.closing:
-                raise ValueError("Session is already stopping")
-            # A terminal task may still be publishing its notice.
+            if task_id is not None:
+                target = next(
+                    (
+                        r
+                        for r in self.records
+                        if r["sid"] == sid
+                        and r["id"] == task_id
+                        and r["status"] in ACTIVE
+                    ),
+                    None,
+                )
+                if not target:
+                    raise LookupError("Task is no longer active")
+                key = queue_key(target)
+            if self.closing or key in self.stopping:
+                raise ValueError("Queue is already stopping")
             if not any(
-                r["sid"] == sid and r["status"] == "running" for r in self.records
+                queue_key(r) == key and r["status"] == "running" for r in self.records
             ):
-                if self._discard_pending(sid, "Queue cancelled"):
-                    self.lock.notify_all()
-                    await self.save()
+                await self.save(*self._discard_pending(key, "Queue cancelled"))
                 return {"status": "cancelled"}
-            self.stopping.add(sid)
-            worker = self.workers.get(sid)
-            if worker:
-                worker.cancel()
+            self.stopping.add(key)
+            worker = self.workers[key]
+            worker.cancel()
         try:
-            if worker:
-                await asyncio.gather(worker, return_exceptions=True)
-            self._discard_pending(sid, "Queue cancelled")
-            self.workers.pop(sid, None)
-            await self.save()
+            await asyncio.shield(worker)
         finally:
-            self.stopping.discard(sid)
+            self.stopping.discard(key)
         return {"status": "cancelled"}
 
     async def close(self):
         async with self.lock:
             self.closing = True
             workers = list(self.workers.values())
-            for sid, worker in self.workers.items():
-                if sid not in self.stopping:
+            for key, worker in self.workers.items():
+                if key not in self.stopping:
                     worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
-        for record in self.records:
-            if record["status"] in ACTIVE:
-                record.update(
-                    status="cancelled", ended=time.time(), result="Plugin shut down"
-                )
+        remaining = [r for r in self.records if r["status"] in ACTIVE]
+        for record in remaining:
+            record.update(
+                status="cancelled", ended=time.time(), result="Plugin shut down"
+            )
         self._prompts.clear()
         self.workers.clear()
-        await self.save()
+        await self.save(*remaining)

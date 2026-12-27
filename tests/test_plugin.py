@@ -28,8 +28,24 @@ def plugin_module(monkeypatch):
 
             return decorator
 
+    def validate(sid):
+        parts = sid.split(":", 2)
+        if len(parts) != 3 or not all(parts):
+            raise ValueError("Invalid session routing key")
+
     modules = {
         "core": {},
+        "core.agent.workspace": {
+            "get_workspace_root": lambda sid: (
+                Path.cwd() / "workspaces" / sid.replace(":", "_")
+            ),
+            "resolve_workspace_path": lambda sid, path: (
+                Path.cwd() / "workspaces" / sid.replace(":", "_") / path
+            ),
+        },
+        "core.chat.session": {
+            "Session": SimpleNamespace(from_sid=lambda sid: validate(sid))
+        },
         "core.chat": {"KiraMessageBatchEvent": object, "MessageChain": list},
         "core.chat.message_elements": {"Text": str},
         "core.plugin": {
@@ -110,6 +126,7 @@ async def test_api_incremental_output_whitelist_and_tool_scope(plugin_module):
         records=[
             dict(
                 id="one",
+                workspace="/project",
                 sid="chat:1",
                 agent="codex",
                 status="completed",
@@ -146,3 +163,33 @@ async def test_api_incremental_output_whitelist_and_tool_scope(plugin_module):
     )
     with pytest.raises(HTTPException):
         await plugin.task_submit({"queue": "yes"})
+
+
+@pytest.mark.asyncio
+async def test_workspace_and_routing(plugin_module, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    plugin = plugin_module.LocalCodingAgentsPlugin(None, {"allowed_sessions": ["*"]})
+    plugin.allowed_sessions = {"*"}
+    plugin.panel = plugin_module.TaskPanel(plugin, tmp_path / "state")
+    assert (
+        plugin._resolve_workspace("qq:dm:1", "") == tmp_path / "workspaces" / "qq_dm_1"
+    )
+    assert (
+        plugin._resolve_workspace("qq:dm:1", "api")
+        == tmp_path / "workspaces" / "qq_dm_1" / "api"
+    )
+    assert plugin._resolve_workspace("qq:dm:1", str(tmp_path)) == tmp_path
+    with pytest.raises(HTTPException) as failed:
+        await plugin.task_submit(
+            {"sid": "qq:dm", "agent": "codex", "instruction": "bad"}
+        )
+    assert failed.value.status_code == 400 and not plugin.panel.records
+    with pytest.raises(ValueError):
+        plugin._resolve_workspace("qq:dm:1", tmp_path.anchor)
+    plugin.plugin_cfg["allow_custom_workspace"] = False
+    with pytest.raises(ValueError):
+        plugin._resolve_workspace("qq:dm:1", "api")
+    for tool in (plugin.run_codex, plugin.run_claude_code, plugin.append_coding_task):
+        assert {"workspace", "new_session"} <= tool.registration[1][2][
+            "properties"
+        ].keys()

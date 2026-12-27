@@ -8,10 +8,21 @@ from core.chat.message_elements import Text
 from core.plugin import BasePlugin, Priority, logger, on, register
 from core.plugin.pages import PageMenu, PluginPage
 from core.provider import LLMRequest
-from core.utils.path_utils import get_data_path, get_root_path
+from core.agent.workspace import get_workspace_root, resolve_workspace_path
+from core.chat.session import Session
 from fastapi import HTTPException
 
 from .dashboard import TaskPanel
+
+
+WORKSPACE = {
+    "type": "string",
+    "description": "Optional workspace. Omit for the current KiraAI session directory. Relative paths use that directory, data/ uses KiraAI data, absolute paths select a project.",
+}
+NEW_SESSION = {
+    "type": "boolean",
+    "description": "Start a fresh CLI conversation in this workspace instead of resuming. Use when a previous CLI session is unavailable.",
+}
 
 
 class LocalCodingAgentsPlugin(BasePlugin):
@@ -22,7 +33,6 @@ class LocalCodingAgentsPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
         self.allowed_sessions: set[str] = set()
-        self.workspace_path: Path | None = None
         self.max_turns = 8
         self.timeout_seconds = 300
         self.max_output_chars = 12000
@@ -38,9 +48,6 @@ class LocalCodingAgentsPlugin(BasePlugin):
         self.timeout_seconds = self._positive_int("timeout_seconds", 300, maximum=3600)
         self.max_output_chars = self._positive_int(
             "max_output_chars", 12000, maximum=50000
-        )
-        self.workspace_path = self._resolve_workspace(
-            self.plugin_cfg.get("workspace_path")
         )
         self.panel = await asyncio.to_thread(self._load_panel)
         logger.info("CC Bridge task panel initialized")
@@ -59,19 +66,34 @@ class LocalCodingAgentsPlugin(BasePlugin):
             return default
         return min(max(value, 1), maximum)
 
-    @staticmethod
-    def _resolve_workspace(raw_path: object) -> Path:
-        raw = str(raw_path or "data/coding_workspace").strip()
-        if raw.startswith("data/") or raw.startswith("data\\"):
-            candidate = get_data_path() / raw[5:]
-        else:
-            candidate = Path(raw)
-            if not candidate.is_absolute():
-                candidate = get_root_path() / candidate
-        resolved = candidate.resolve()
-        if resolved == Path(resolved.anchor):
-            raise ValueError("Workspace path must not be a filesystem root")
-        return resolved
+    @property
+    def custom_workspaces(self):
+        return self.plugin_cfg.get("allow_custom_workspace", True) is True
+
+    def _resolve_workspace(self, sid: str, workspace: str) -> Path:
+        Session.from_sid(sid)
+        if not isinstance(workspace, str) or any(ord(c) < 32 for c in workspace):
+            raise ValueError("Invalid workspace")
+        raw = workspace.strip()
+        if raw and not self.custom_workspaces:
+            raise ValueError("Custom workspaces are disabled")
+        try:
+            if raw:
+                path = resolve_workspace_path(sid, raw)
+            else:
+                path = get_workspace_root(sid)
+                if path.resolve() != path:
+                    raise ValueError("Session workspace is redirected")
+            resolved = path.resolve()
+            if resolved == Path(resolved.anchor) or (
+                resolved.exists() and not resolved.is_dir()
+            ):
+                raise ValueError(
+                    "Choose a working directory other than the filesystem root"
+                )
+            return resolved
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("Cannot resolve workspace") from exc
 
     def _session_is_allowed(self, sid: str) -> bool:
         return "*" in self.allowed_sessions or sid in self.allowed_sessions
@@ -93,13 +115,23 @@ class LocalCodingAgentsPlugin(BasePlugin):
         {
             "type": "object",
             "properties": {
-                "task": {"type": "string", "description": "The coding task for Codex."}
+                "workspace": WORKSPACE,
+                "new_session": NEW_SESSION,
+                "task": {"type": "string", "description": "The coding task for Codex."},
             },
             "required": ["task"],
         },
     )
-    async def run_codex(self, event: KiraMessageBatchEvent, task: str) -> str:
-        return await self._submit_for_session(event.sid, "codex", task)
+    async def run_codex(
+        self,
+        event: KiraMessageBatchEvent,
+        task: str,
+        workspace: str = "",
+        new_session: bool = False,
+    ) -> str:
+        return await self._submit_for_session(
+            event.sid, "codex", task, workspace, new_session
+        )
 
     @register.tool(
         "run_claude_code",
@@ -107,22 +139,36 @@ class LocalCodingAgentsPlugin(BasePlugin):
         {
             "type": "object",
             "properties": {
+                "workspace": WORKSPACE,
+                "new_session": NEW_SESSION,
                 "task": {
                     "type": "string",
                     "description": "The coding task for Claude Code.",
-                }
+                },
             },
             "required": ["task"],
         },
     )
-    async def run_claude_code(self, event: KiraMessageBatchEvent, task: str) -> str:
-        return await self._submit_for_session(event.sid, "claude", task)
+    async def run_claude_code(
+        self,
+        event: KiraMessageBatchEvent,
+        task: str,
+        workspace: str = "",
+        new_session: bool = False,
+    ) -> str:
+        return await self._submit_for_session(
+            event.sid, "claude", task, workspace, new_session
+        )
 
-    async def _submit_for_session(self, sid: str, agent: str, task: str) -> str:
+    async def _submit_for_session(
+        self, sid: str, agent: str, task: str, workspace: str, new_session: bool
+    ) -> str:
         if self.panel is None:
             return "CC Bridge is not initialized."
         try:
-            result = await self.panel.submit(sid, agent, task)
+            result = await self.panel.submit(
+                sid, agent, task, workspace=workspace, new_session=new_session
+            )
             return f"Submitted {agent} task {result['id']}. I will send the result when it completes."
         except ValueError as exc:
             return str(exc)
@@ -139,7 +185,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
             return "Permission denied or plugin unavailable."
         return json.dumps(
             [
-                {k: r[k] for k in ("id", "agent", "status", "result")}
+                {k: r[k] for k in ("id", "agent", "workspace", "status", "result")}
                 for r in self.panel.records
                 if r["sid"] == event.sid
             ][-10:]
@@ -147,38 +193,54 @@ class LocalCodingAgentsPlugin(BasePlugin):
 
     @register.tool(
         "append_coding_task",
-        "Queue an instruction after this session's active task succeeds, or resume its CLI session when idle. Never injects into a running turn.",
+        "Queue an instruction after this chat and workspace's active task succeeds, or resume its CLI session when idle. Never injects into a running turn.",
         {
             "type": "object",
             "properties": {
                 "agent": {"type": "string", "enum": ["codex", "claude"]},
                 "instruction": {"type": "string"},
+                "workspace": WORKSPACE,
+                "new_session": NEW_SESSION,
             },
             "required": ["agent", "instruction"],
         },
     )
     async def append_coding_task(
-        self, event: KiraMessageBatchEvent, agent: str, instruction: str
+        self,
+        event: KiraMessageBatchEvent,
+        agent: str,
+        instruction: str,
+        workspace: str = "",
+        new_session: bool = False,
     ) -> str:
         if self.panel is None:
             return "Plugin unavailable."
         try:
             return str(
-                await self.panel.submit(event.sid, agent, instruction, queue=True)
+                await self.panel.submit(
+                    event.sid,
+                    agent,
+                    instruction,
+                    queue=True,
+                    workspace=workspace,
+                    new_session=new_session,
+                )
             )
         except ValueError as exc:
             return str(exc)
 
     @register.tool(
         "cancel_coding_task",
-        "Interrupt this session's active coding task and discard its queue.",
-        {"type": "object", "properties": {}},
+        "Stop the current chat's task and queue in the specified workspace. Omit workspace for the session directory.",
+        {"type": "object", "properties": {"workspace": WORKSPACE}},
     )
-    async def cancel_coding_task(self, event: KiraMessageBatchEvent) -> str:
+    async def cancel_coding_task(
+        self, event: KiraMessageBatchEvent, workspace: str = ""
+    ) -> str:
         if self.panel is None:
             return "Plugin unavailable."
         try:
-            return str(await self.panel.cancel(event.sid))
+            return str(await self.panel.cancel(event.sid, workspace=workspace))
         except ValueError as exc:
             return str(exc)
 
@@ -215,9 +277,10 @@ class LocalCodingAgentsPlugin(BasePlugin):
     async def task_list(self):
         panel = self._require_panel()
         return {
+            "allow_custom_workspace": self.custom_workspaces,
             "sessions": sorted(
                 s
-                for s in (set(panel.sessions) | self.allowed_sessions)
+                for s in ({r["sid"] for r in panel.records} | self.allowed_sessions)
                 if s != "*" and self._session_is_allowed(s)
             ),
             "tasks": [
@@ -254,6 +317,8 @@ class LocalCodingAgentsPlugin(BasePlugin):
                 payload.get("agent"),
                 payload.get("instruction"),
                 payload.get("queue", False),
+                workspace=payload.get("workspace", ""),
+                new_session=payload.get("new_session", False),
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

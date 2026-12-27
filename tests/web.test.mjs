@@ -67,12 +67,16 @@ test('session changes isolate drafts and Enter in the session field cannot submi
  try {
   await import('../web/js/app.js?drafts');
   get('session').value='A'; get('session').oninput();
+  get('agent').value='claude'; get('workspace').value='backend'; get('new-session').checked=true;
   get('prompt').value='draft A';
   get('sessions').value='B'; get('sessions').onchange();
   assert.equal(get('prompt').value,'');
+  assert.equal(get('agent').value,'codex'); assert.equal(get('workspace').value,'');
   get('prompt').value='draft B';
   get('session').value='A'; get('session').oninput();
   assert.equal(get('prompt').value,'draft A');
+  assert.equal(get('agent').value,'claude'); assert.equal(get('workspace').value,'backend');
+  assert.equal(get('new-session').checked,true);
   let prevented=false;
   get('session').onkeydown({key:'Enter',preventDefault(){prevented=true;}});
   assert.equal(prevented,true);
@@ -167,4 +171,31 @@ test('embedded interrupt dialog only cancels the confirmed task',async()=>{
   dialog.returnValue='interrupt'; await dialog.onclose();
   assert.equal(requests.length,1);
  } finally {globalThis.setTimeout=realTimeout;}
+});
+
+test('history restores project and agent, submit starts a fresh conversation once',async()=>{
+ const get=installPageFixture();
+ const timer=globalThis.setTimeout;
+ globalThis.setTimeout=()=>0;
+ const task={id:'a',sid:'qq:dm:1',agent:'claude',status:'running',instruction:'work',created:1,offset:0,output:'',workspace:'/project/api',requested_workspace:'api'};
+ let payload;
+ globalThis.fetch=async(url,options)=>{
+  if(options.method==='POST')payload=JSON.parse(options.body);
+  return {ok:true,json:async()=>options.method==='POST'||!url.endsWith('/tasks')?task:{sessions:[task.sid],tasks:[task]}};
+ };
+ const tick=()=>new Promise(resolve=>setImmediate(resolve));
+ try{
+  await import('../web/js/app.js?workspace'); await tick();
+  get('history').children[0].onclick(); await tick();
+  assert.equal(get('task-workspace').textContent,'/project/api');
+  assert.equal(get('workspace').value,'api');
+  assert.equal(get('agent').value,'claude');
+  assert.equal(get('submit-label').textContent,messages.en.queue);
+  get('workspace').value='another'; get('workspace').oninput();
+  assert.equal(get('submit-label').textContent,messages.en.submit);
+  get('new-session').checked=true; get('prompt').value='go';
+  await get('compose').onsubmit({preventDefault(){}});
+  assert.deepEqual(payload,{sid:task.sid,agent:'claude',workspace:'another',instruction:'go',queue:true,new_session:true});
+  assert.equal(get('new-session').checked,false);
+ }finally{globalThis.setTimeout=timer;}
 });

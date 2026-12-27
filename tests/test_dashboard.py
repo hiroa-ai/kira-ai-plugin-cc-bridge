@@ -42,13 +42,18 @@ class Plugin:
     max_output_chars = 1000
 
     def __init__(self, workspace):
-        self.workspace_path = workspace
+        self.root = workspace
+        self.root.mkdir(parents=True)
+
         self.notices = []
         self.commands = []
         self.script = """import json,sys,uuid
 print(json.dumps({'type':'thread.started','thread_id':str(uuid.uuid4())}),flush=True)
 print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':sys.stdin.read()}}),flush=True)
 """
+
+    def _resolve_workspace(self, sid, workspace):
+        return (self.root / workspace).resolve()
 
     def _session_is_allowed(self, sid):
         return sid in {"chat:1", "chat:2"}
@@ -82,12 +87,15 @@ async def test_queue_resume_isolation_and_restart(setup):
     await panel.submit("chat:1", "codex", "two", queue=True)
     await panel.submit("chat:2", "codex", "other")
     await finished(panel)
-    first_id = panel.sessions["chat:1"]["agents"]["codex"]
+    first_id = panel.store.resume(panel.identity(panel.records[0]))
     assert len(plugin.notices) == 3
     assert all(r["status"] == "completed" for r in panel.records)
     assert any(resume is not None for _, resume in plugin.commands)
-    assert [r["result"] for r in plugin.notices] == ["one", "two", "other"]
-    assert plugin.commands[-1] == ("codex", None)
+    assert [r["result"] for r in plugin.notices if r["sid"] == "chat:1"] == [
+        "one",
+        "two",
+    ]
+    assert plugin.commands.count(("codex", None)) == 2
     assert not (panel.data / "workspaces").exists()
     reloaded = TaskPanel(plugin, panel.data)
     await reloaded.submit("chat:1", "codex", "after restart")
@@ -131,7 +139,7 @@ async def test_timeout_stops_queue_and_leaves_edits(setup):
     await panel.submit("chat:1", "codex", "two", queue=True)
     await finished(panel)
     assert [r["status"] for r in panel.records] == ["timed_out", "cancelled"]
-    assert (plugin.workspace_path / "example.txt").read_text() == "changed\n"
+    assert (plugin.root / "example.txt").read_text() == "changed\n"
     assert len(plugin.notices) == 1
 
 
@@ -141,10 +149,10 @@ async def test_running_cancel_kills_process_group(setup):
     plugin.script = "import subprocess,sys,time; from pathlib import Path; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); Path('child.pid').write_text(str(p.pid)); time.sleep(30)"
     await panel.submit("chat:1", "codex", "one")
     for _ in range(100):
-        if (plugin.workspace_path / "child.pid").exists():
+        if (plugin.root / "child.pid").exists():
             break
         await asyncio.sleep(0.01)
-    child = int((plugin.workspace_path / "child.pid").read_text())
+    child = int((plugin.root / "child.pid").read_text())
     await panel.cancel("chat:1")
     assert panel.records[0]["status"] == "cancelled"
     if os.name == "nt":
@@ -164,7 +172,7 @@ async def test_restart_marks_pending_and_never_replays(setup):
     await panel.submit("chat:1", "codex", "secret instruction")
     await panel.cancel("chat:1")
     panel.records[0]["status"] = "running"
-    await panel.save()
+    await panel.save(*panel.records)
     reloaded = TaskPanel(plugin, panel.data)
     assert reloaded.records[0]["status"] == "interrupted"
     assert not reloaded.workers and not reloaded._prompts
@@ -263,6 +271,9 @@ async def test_live_output_and_missing_id_fail_closed(setup):
     plugin.plugin_cfg = {"changed": True}
     await panel.submit("chat:1", "codex", "new configuration")
     await finished(panel)
+    assert panel.records[-1]["failure"] == "missingSession"
+    await panel.submit("chat:1", "codex", "reset", new_session=True)
+    await finished(panel)
     assert panel.records[-1]["status"] == "completed"
     assert len(plugin.commands) == 2
 
@@ -307,7 +318,7 @@ async def test_close_before_worker_starts_and_non_string_agent(setup):
 @pytest.mark.asyncio
 async def test_shared_directory_fifo(setup):
     plugin, panel = setup
-    file = plugin.workspace_path / "existing.txt"
+    file = plugin.root / "existing.txt"
     file.write_text("uncommitted", encoding="utf8")
     plugin.script = """from pathlib import Path
 import sys, json, uuid
@@ -317,33 +328,73 @@ path.write_text(text)
 print(json.dumps(dict(type='result',result=text,session_id=str(uuid.uuid4()))))
 """
     await panel.submit("chat:1", "codex", "A")
-    await panel.submit("chat:2", "claude", "B")
+    await panel.submit("chat:1", "codex", "B", queue=True)
     await panel.submit("chat:1", "codex", "C", queue=True)
     await finished(panel)
     assert file.read_text() == "uncommitted A B C"
-    assert not (plugin.workspace_path / ".git").exists()
+    assert not (plugin.root / ".git").exists()
 
 
 @pytest.mark.asyncio
-async def test_cancel_waiting_chat_leaves_owner_running(setup, monkeypatch):
+async def test_parallel_chats_and_projects_cancel_independently(setup, monkeypatch):
     _, panel = setup
     started, release = asyncio.Event(), asyncio.Event()
+    live = []
 
-    async def execute(record, root):
-        started.set()
+    async def execute(record):
+        live.append(record["instruction"])
+        if len(live) == 3:
+            started.set()
         await release.wait()
-        return "completed"
+        return "completed", str(uuid.uuid4())
 
     monkeypatch.setattr(panel, "execute", execute)
-    await panel.submit("chat:1", "codex", "first")
+    await panel.submit("chat:1", "codex", "A")
+    await panel.submit("chat:2", "claude", "B")
+    await panel.submit("chat:1", "codex", "C", workspace="other")
+    await panel.submit("chat:1", "codex", "D", workspace="./other", queue=True)
     await asyncio.wait_for(started.wait(), 2)
-    await panel.submit("chat:2", "claude", "waiting")
-    await asyncio.sleep(0.01)
-    assert [r["status"] for r in panel.records] == ["running", "queued"]
-    await panel.cancel("chat:2")
+    assert set(live) == {"A", "B", "C"}
+    await panel.cancel("chat:1", workspace="other")
     release.set()
-    await asyncio.wait_for(finished(panel), 3)
-    assert [r["status"] for r in panel.records] == ["completed", "cancelled"]
+    await finished(panel)
+    assert [r["status"] for r in panel.records] == [
+        "completed",
+        "completed",
+        "cancelled",
+        "cancelled",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_project_resume_and_reset(setup):
+    plugin, panel = setup
+    for project in ("a", "b"):
+        await panel.submit("chat:1", "codex", "first", workspace=project)
+        await finished(panel)
+    first = panel.store.resume(panel.identity(panel.records[0]))
+    plugin.plugin_cfg = {"timeout_seconds": 18, "claude": {"model": "unrelated"}}
+    await panel.submit("chat:1", "codex", "continue", workspace="./a")
+    await finished(panel)
+    assert plugin.commands == [("codex", None), ("codex", None), ("codex", first)]
+    await panel.submit("chat:1", "codex", "reset", workspace="a", new_session=True)
+    await finished(panel)
+    assert plugin.commands[-1] == ("codex", None)
+
+
+@pytest.mark.asyncio
+async def test_large_result_and_inherited_pipes(setup):
+    plugin, panel = setup
+    plugin.script = """import json,sys,subprocess
+sys.stdin.read()
+subprocess.Popen([sys.executable,'-c','import time;time.sleep(15)'])
+print(json.dumps(dict(type='result',result='中'*30000),ensure_ascii=False))
+"""
+    await panel.submit("chat:1", "codex", "large")
+    await finished(panel)
+    assert panel.records[0]["status"] == "completed"
+    assert panel.records[0]["result"] == "中" * 1000
+    assert panel.records[0]["output"] == "中" * 30000 + "\n"
 
 
 @pytest.mark.asyncio
@@ -391,7 +442,7 @@ async def test_sqlite_only_updates_changed_rows(setup):
     await finished(panel)
     reloaded = TaskPanel(plugin, panel.data)
     assert reloaded.records == panel.records
-    assert reloaded.sessions == panel.sessions
+    assert reloaded.store.resume(panel.identity(panel.records[0]))
     assert [r["result"] for r in reloaded.records] == ["first", "next"]
 
 
@@ -401,18 +452,19 @@ async def test_sqlite_transaction_rollback_and_retry(setup):
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
     panel.records[0]["result"] = "updated"
-    panel.sessions["chat:1"]["agents"]["codex"] = None
+    identity = panel.identity(panel.records[0])
+    replacement = str(uuid.uuid4())
     with closing(sqlite3.connect(panel.store.path)) as db:
         db.execute("""CREATE TRIGGER reject_session BEFORE UPDATE ON sessions
                       BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
         with pytest.raises(sqlite3.IntegrityError, match="blocked"):
-            await panel.save()
+            await panel.save(panel.records[0], session=(*identity, replacement))
         assert db.execute("SELECT result FROM tasks").fetchone() == ("first",)
         db.execute("DROP TRIGGER reject_session")
-    await panel.save()
+    await panel.save(panel.records[0], session=(*identity, replacement))
     reloaded = TaskPanel(plugin, panel.data)
     assert reloaded.records == panel.records
-    assert reloaded.sessions == panel.sessions
+    assert reloaded.store.resume(panel.identity(panel.records[0]))
 
 
 @pytest.mark.asyncio
@@ -421,7 +473,7 @@ async def test_history_eviction_persists_in_order(setup):
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
     panel.records.extend(dict(panel.records[0], id=str(i)) for i in range(99))
-    await panel.save()
+    await panel.save(*panel.records)
     await panel.submit("chat:2", "codex", "newest")
     await finished(panel)
     reloaded = TaskPanel(plugin, panel.data)
@@ -437,9 +489,8 @@ async def test_missing_uuid_survives_history_eviction_and_restart(setup):
     plugin.script = "import sys; sys.stdin.read()"
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
-    assert panel.sessions["chat:1"]["agents"] == {"codex": None}
-    panel.records.clear()
-    await panel.save()
+    with closing(sqlite3.connect(panel.store.path)) as db, db:
+        db.execute("DELETE FROM tasks")
     reloaded = TaskPanel(plugin, panel.data)
     await reloaded.submit("chat:1", "codex", "second")
     await finished(reloaded)
@@ -456,29 +507,32 @@ async def test_cancelled_write_finishes_before_next_transaction(setup, monkeypat
     write = panel.store.write
     writes = []
 
-    def slow_write(records, sessions):
+    def slow_write(records, session, removed):
         assert threading.current_thread() is not threading.main_thread()
-        writes.append(sessions)
+        writes.append(records[0]["result"])
         loop.call_soon_threadsafe(started.set)
         assert release.wait(3)
-        return write(records, sessions)
+        return write(records, session, removed)
 
+    await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
     monkeypatch.setattr(panel.store, "write", slow_write)
-    panel.sessions["chat:1"] = {"agents": {}, "config": "cfg"}
-    first = asyncio.create_task(panel.save())
+    record = panel.records[0]
+    first = asyncio.create_task(panel.save(record))
     await asyncio.wait_for(started.wait(), 2)
     first.cancel()
-    panel.sessions["chat:1"]["agents"]["codex"] = None
-    second = asyncio.create_task(panel.save())
+    record["result"] = "second"
+    second = asyncio.create_task(panel.save(record))
     await asyncio.sleep(0)
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await first
     await second
-    assert writes[0]["chat:1"]["agents"] == {}
-    assert TaskPanel(panel.plugin, panel.data).sessions == panel.sessions
+    assert writes == ["first", "second"]
+    assert TaskPanel(panel.plugin, panel.data).records == panel.records
 
 
+@pytest.mark.asyncio
 @pytest.mark.asyncio
 async def test_cli_errors_logged_without_copying_stderr_to_chat(setup, caplog):
     plugin, panel = setup
@@ -567,3 +621,69 @@ async def test_stderr_logged_in_order_off_loop(setup, monkeypatch):
     assert "".join(chunks) == expected
     assert "日志" not in str(TaskPanel(plugin, panel.data).records)
     assert panel.records[0]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_over_100_chats_keep_independent_sessions(setup, monkeypatch):
+    plugin, panel = setup
+    monkeypatch.setattr(plugin, "_session_is_allowed", lambda sid: True)
+
+    async def execute(record):
+        return "completed", str(uuid.uuid4())
+
+    monkeypatch.setattr(panel, "execute", execute)
+    for i in range(101):
+        await panel.submit(f"qq:dm:{i}", "codex", "run")
+        await finished(panel)
+    assert len(panel.records) == 100
+    assert panel.records[-1]["status"] == "completed"
+    with closing(sqlite3.connect(panel.store.path)) as db:
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (101,)
+
+
+@pytest.mark.asyncio
+async def test_failure_while_saving_followup(setup, monkeypatch):
+    plugin, panel = setup
+    start, release = asyncio.Event(), asyncio.Event()
+
+    async def execute(record):
+        start.set()
+        await release.wait()
+        return "failed", None
+
+    monkeypatch.setattr(panel, "execute", execute)
+    await panel.submit("chat:1", "codex", "run")
+    await asyncio.wait_for(start.wait(), 2)
+    save = panel.save
+
+    async def delayed_save(*records, **kwargs):
+        if (
+            records
+            and records[0]["instruction"] == "follow"
+            and records[0]["status"] == "queued"
+        ):
+            release.set()
+        await save(*records, **kwargs)
+
+    monkeypatch.setattr(panel, "save", delayed_save)
+    await panel.submit("chat:1", "codex", "follow", queue=True)
+    await finished(panel)
+    assert [r["status"] for r in TaskPanel(plugin, panel.data).records] == [
+        "failed",
+        "cancelled",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_oversized_event_fails_instead_of_reporting_stale_result(setup):
+    plugin, panel = setup
+    plugin.timeout_seconds = 6
+    plugin.script = """import sys,json
+sys.stdin.read()
+print(json.dumps(dict(type="result",result="progress")))
+print("x"*(8*1024*1024+1))
+"""
+    await panel.submit("chat:1", "codex", "large")
+    await finished(panel)
+    assert panel.records[0]["failure"] == "eventTooLarge"
+    assert panel.records[0]["status"] == "failed"

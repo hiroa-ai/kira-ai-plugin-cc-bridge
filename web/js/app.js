@@ -24,10 +24,11 @@ function translate() {
   document.documentElement.lang = lang;
   $('language').value = lang;
   document.querySelectorAll('[data-i18n]').forEach(el => {el.textContent = t(el.dataset.i18n);});
-  for (const id of ['language', 'session', 'sessions', 'prompt', 'agent', 'history']) {
+  for (const id of ['language', 'session', 'sessions', 'prompt', 'agent', 'history', 'workspace']) {
     $(id).setAttribute('aria-label', t(id));
   }
   $('session').placeholder = t('session');
+  $('workspace').placeholder = t('workspace');
   $('prompt').placeholder = t('prompt');
   renderList();
   renderDetail();
@@ -38,7 +39,7 @@ function renderList() {
   $('connection').dataset.state = connected ? 'online' : 'offline';
   const sid = $('session').value.trim();
   const visible = tasks.filter(r => !sid || r.sid === sid);
-  $('submit-label').textContent = t(sid && visible.some(active) ? 'queue' : 'submit');
+  $('submit-label').textContent = t(sid && visible.some(r => active(r) && [r.requested_workspace || '', r.workspace].includes($('workspace').value.trim())) ? 'queue' : 'submit');
   const optionsKey = JSON.stringify([lang, sessions]);
   if (optionsKey !== sessionKey) {
     sessionKey = optionsKey;
@@ -72,10 +73,13 @@ function renderList() {
     title.textContent = r.instruction.slice(0, 160);
     const source = document.createElement('small');
     source.textContent = agentName(r.agent) + (sid ? '' : '  ·  ' + r.sid);
+    if (r.workspace) {
+      source.textContent += '  ·  ' + r.workspace;
+      source.title = r.workspace;
+    }
     button.replaceChildren(status, time, title, source);
     button.onclick = () => {
-      $('agent').value = r.agent;
-      switchSession(r.sid, r.id);
+      switchSession(r.sid, r.id, r);
     };
     return button;
   }));
@@ -86,13 +90,14 @@ function renderDetail() {
   $('welcome').hidden = !!detail;
   $('cancel').disabled = $('cancel').hidden = !detail || !active(detail);
   if (!detail) {
-    $('instruction').textContent = $('output').textContent = '';
+    $('task-workspace').textContent = $('instruction').textContent = $('output').textContent = '';
     $('welcome-title').textContent = t(selected ? 'loading' : 'welcome');
     return;
   }
   const r = detail;
   $('status').dataset.status = r.status;
   $('status').textContent = t(r.status);
+  $('task-workspace').textContent = r.workspace || '';
   $('task-agent').textContent = agentName(r.agent);
   $('task-id').textContent = '#' + r.id.slice(0, 8);
   $('task-id').title = r.id;
@@ -108,13 +113,28 @@ function renderDetail() {
   if ($('output').textContent !== text) $('output').textContent = text;
 }
 
-function switchSession(value, id = null) {
+function draft() {
+  return {instruction: $('prompt').value, agent: $('agent').value || 'codex',
+    workspace: $('workspace').hidden ? '' : $('workspace').value.trim(), new_session: !!$('new-session').checked};
+}
+
+function switchSession(value, id = null, task = null) {
   const sid = value.trim();
   if (sid !== draftSession) {
-    if ($('prompt').value) drafts.set(draftSession, $('prompt').value);
+    const previous = draft();
+    if (previous.instruction) drafts.set(draftSession, previous);
     else drafts.delete(draftSession);
     draftSession = sid;
-    $('prompt').value = drafts.get(sid) || '';
+    const saved = drafts.get(sid);
+    $('prompt').value = saved?.instruction || '';
+    $('agent').value = saved?.agent || 'codex';
+    $('workspace').value = saved?.workspace || '';
+    $('new-session').checked = !!saved?.new_session;
+  }
+  if (task && !$('prompt').value) {
+    $('agent').value = task.agent;
+    $('workspace').value = $('workspace').hidden ? '' : (task.requested_workspace || '');
+    $('new-session').checked = false;
   }
   $('session').value = value;
   select(id);
@@ -144,6 +164,7 @@ async function refresh() {
     if (token !== generation) return;
     tasks = data.tasks;
     sessions = data.sessions;
+    $('workspace').hidden = data.allow_custom_workspace === false;
     if (selected && !tasks.some(r => r.id === selected)) {
       resetSelection(null);
     } else if (selected) {
@@ -181,7 +202,8 @@ function showError() { $('error').textContent = t('error'); }
 
 $('session').oninput = () => switchSession($('session').value);
 $('sessions').onchange = () => switchSession($('sessions').value);
-$('session').onkeydown = e => {
+$('workspace').oninput = renderList;
+$('workspace').onkeydown = $('session').onkeydown = e => {
   if (e.key === 'Enter' && !e.isComposing) e.preventDefault();
 };
 $('language').onchange = () => { lang = $('language').value; translate(); };
@@ -201,21 +223,22 @@ $('compose').onsubmit = async e => {
     switchSession($('session').value);
     return;
   }
-  const instruction = $('prompt').value;
+  const submitted = draft();
   busy = $('submit').disabled = true;
   try {
-    const r = await api('/tasks', {
-      sid, agent: $('agent').value, instruction, queue: true,
-    });
-    if (draftSession === sid && $('prompt').value === instruction) $('prompt').value = '';
-    if (drafts.get(sid) === instruction) drafts.delete(sid);
+    const r = await api('/tasks', {sid, ...submitted, queue: true});
+    if (draftSession === sid && JSON.stringify(draft()) === JSON.stringify(submitted)) {
+      $('prompt').value = '';
+      $('new-session').checked = false;
+    }
+    if (JSON.stringify(drafts.get(sid)) === JSON.stringify(submitted)) drafts.delete(sid);
     if (submittedGeneration === generation) {
       await select(r.id);
     } else {
       await refresh();
     }
-  } catch {
-    showError();
+  } catch (err) {
+    $('error').textContent = t(err.status === 400 ? 'invalidTask' : 'error');
   } finally {
     busy = $('submit').disabled = false;
   }

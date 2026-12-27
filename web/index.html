@@ -52,6 +52,7 @@
               <svg><use href="./icons.svg#stop"/></svg><span data-i18n="stop"></span>
             </button>
           </div>
+          <p id="task-workspace" dir="auto"></p>
           <h2 id="instruction" tabindex="0"></h2>
           <p id="failure" role="alert" hidden></p>
           <section>
@@ -64,6 +65,10 @@
       <footer>
         <p id="error" role="alert"></p>
         <form id="compose">
+          <div class="project-row">
+            <input id="workspace" type="text" autocomplete="off" spellcheck="false">
+            <label><input type="checkbox" id="new-session"><span data-i18n="newSession"></span></label>
+          </div>
           <textarea id="prompt" maxlength="16000" required></textarea>
           <div class="tools">
             <label class="picker">
